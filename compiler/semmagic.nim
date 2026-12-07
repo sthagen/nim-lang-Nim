@@ -96,6 +96,15 @@ proc semArrGet(c: PContext; n: PNode; flags: TExprFlags): PNode =
       result = errorNode(c, n)
 
 proc semArrPut(c: PContext; n: PNode; flags: TExprFlags): PNode =
+  let a = n[1].skipHiddenAddr
+  if n.len > 3 and a.typ != nil and a.typ.skipTypes(abstractInst).kind in {tyPtr, tyRef}:
+    # `p[i] = x` dereferences `p`, also when written as `[]=`(p, i, x)
+    # like templates do (#7272):
+    var call = newNodeI(nkCall, n.info)
+    call.add newIdentNode(getIdent(c.cache, "[]="), n.info)
+    call.add newDeref(a)
+    for i in 2..<n.len: call.add n[i]
+    return semExprNoType(c, call)
   # rewrite `[]=`(a, i, x)  back to ``a[i] = x``.
   let b = newNodeI(nkBracketExpr, n.info)
   b.add(n[1].skipHiddenAddr)
@@ -596,6 +605,20 @@ proc checkDefault(c: PContext, n: PNode): PNode =
   if constructed.requiresInit:
     message(c.config, n.info, warnUnsafeDefault, typeToString(constructed))
 
+proc isEmptyOrNone(t: PType, closure: RootRef): bool =
+  result = t.kind in {tyEmpty, tyNone}
+
+proc checkSizeOfType(c: PContext; n: PNode) =
+  ## Reports a `sizeof`/`alignof` call that could not be folded and whose
+  ## type has no layout: the backend cannot generate code for unbound
+  ## generic parameters, type classes or the `empty` type of `[]` (#22431).
+  ## Inside generic bodies the type is only known after instantiation.
+  if c.inGenericContext == 0:
+    let t = n[1].typ.skipTypes({tyTypeDesc, tyStatic})
+    if t.containsGenericType or iterOverType(t, isEmptyOrNone, nil):
+      localError(c.config, n.info, "cannot evaluate '$1' of a non concrete type: '$2'" %
+        [n[0].sym.name.s, typeToString(t)])
+
 proc magicsAfterOverloadResolution(c: PContext, n: PNode,
                                    flags: TExprFlags; expectedType: PType = nil): PNode =
   ## This is the preferred code point to implement magics.
@@ -612,8 +635,10 @@ proc magicsAfterOverloadResolution(c: PContext, n: PNode,
     result = semTypeOf(c, n)
   of mSizeOf:
     result = foldSizeOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mAlignOf:
     result = foldAlignOf(c.config, n, n)
+    if result == n: checkSizeOfType(c, n)
   of mOffsetOf:
     result = foldOffsetOf(c.config, n, n)
   of mArrGet:

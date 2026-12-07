@@ -31,6 +31,12 @@ type
     initConflict # Fields from different branches have been initialized
 
 
+proc enumFieldByPosition(t: PType; pos: BiggestInt): PSym =
+  result = nil
+  if t != nil and t.n != nil:
+    for e in t.n:
+      if e.kind == nkSym and e.sym.position == pos: return e.sym
+
 proc semConstructFields(c: PContext, n: PNode, constrCtx: var ObjConstrContext,
                         flags: TExprFlags): tuple[status: InitStatus, defaults: seq[PNode]]
 
@@ -110,13 +116,22 @@ proc branchVals(c: PContext, caseNode: PNode, caseIdx: int,
       for val in processBranchVals(caseNode[i]):
         result.excl(val)
 
+proc locationRoot(n: PNode): PNode =
+  ## The root of a field access path `a.b.c` that does not go through a
+  ## dereference: `a` for `a.b.c`, `n` itself for a symbol. A path that
+  ## stays inside the storage of an immutable root denotes an immutable
+  ## location, just like the root does.
+  result = n
+  while result.kind in {nkDotExpr, nkCheckedFieldExpr}:
+    result = result[0]
+
 proc findUsefulCaseContext(c: PContext, discrimator: PNode): (PNode, int) =
   result = (nil, 0)
   for i in countdown(c.p.caseContext.high, 0):
     let
       (caseNode, index) = c.p.caseContext[i]
       skipped = caseNode[0].skipHidden
-    if skipped.kind == nkSym and skipped.sym == discrimator.sym:
+    if exprStructuralEquivalent(skipped, discrimator, strictSymEquality = true):
       return (caseNode, index)
 
 proc pickCaseBranch(caseExpr, matched: PNode): PNode =
@@ -251,10 +266,23 @@ proc semConstructFields(c: PContext, n: PNode, constrCtx: var ObjConstrContext,
       template badDiscriminatorError =
         if c.inUncheckedAssignSection == 0:
           let fields = fieldsPresentInBranch(selectedBranch)
-          localError(c.config, constrCtx.initExpr.info,
-            ("cannot prove that it's safe to initialize $1 with " &
-            "the runtime value for the discriminator '$2' ") %
-            [fields, discriminator.sym.name.s])
+          if isSumTypeDiscriminator(discriminator.sym):
+            var names = ""
+            let b = n[selectedBranch]
+            for j in 0..<b.len-1:
+              if b[j].kind in nkCharLit..nkUInt64Lit:
+                let e = enumFieldByPosition(discriminator.sym.typ, b[j].intVal)
+                if e != nil:
+                  if names.len > 0: names.add " or "
+                  names.add "'" & e.name.s & "'"
+            localError(c.config, constrCtx.initExpr.info,
+              ("the fields $1 belong to a branch of a sum type; " &
+              "construct it with the branch name $2") % [fields, names])
+          else:
+            localError(c.config, constrCtx.initExpr.info,
+              ("cannot prove that it's safe to initialize $1 with " &
+              "the runtime value for the discriminator '$2' ") %
+              [fields, discriminator.sym.name.s])
         mergeInitStatus(result.status, initNone)
 
       template wrongBranchError(i) =
@@ -289,7 +317,7 @@ proc semConstructFields(c: PContext, n: PNode, constrCtx: var ObjConstrContext,
 
       if discriminatorVal == nil:
         badDiscriminatorError()
-      elif discriminatorVal.kind == nkSym:
+      elif (let root = locationRoot(discriminatorVal); root.kind == nkSym):
         let (ctorCase, ctorIdx) = findUsefulCaseContext(c, discriminatorVal)
         if ctorCase == nil:
           if discriminatorVal.typ.kind == tyRange:
@@ -300,8 +328,8 @@ proc semConstructFields(c: PContext, n: PNode, constrCtx: var ObjConstrContext,
               valuesInConflictError(diff)
           else:
             badDiscriminatorError()
-        elif discriminatorVal.sym.kind notin {skLet, skParam} or
-            discriminatorVal.sym.typ.kind in {tyVar}:
+        elif root.sym.kind notin {skLet, skParam} or
+            root.sym.typ.kind in {tyVar}:
           if c.inUncheckedAssignSection == 0:
             localError(c.config, discriminatorVal.info,
               "runtime discriminator must be immutable if branch fields are " &
@@ -530,7 +558,7 @@ proc inferSumTypeInstance(c: PContext; n: PNode; owner: PSym): PType =
   inst.add newSymNode(owner, n[0].info)
   for i in 0..<body.kidsLen-1:
     let b = m.bindings.lookup(body[i])
-    if b == nil:
+    if b == nil or b.kind in {tyNil, tyEmpty} or isEmptyContainer(b):
       localError(c.config, n.info,
         "cannot infer generic type for sum type constructor; " &
         "use a type conversion: " & owner.name.s & "[...](...)")
